@@ -14,7 +14,9 @@ import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.UserHandle
 import android.provider.AlarmClock
 import android.provider.MediaStore
@@ -45,6 +47,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -62,10 +69,13 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -73,7 +83,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
 
@@ -145,7 +154,7 @@ class NikoPrefs(ctx: Context) {
         sp.getString("dock", null)?.split("|")?.filter { it.isNotEmpty() }
     fun savePinned(keys: List<String>) { sp.edit().putString("dock", keys.joinToString("|")).apply() }
     fun loadRecents(): List<String> =
-        sp.getString("recents", "")!!.split("|").filter { it.isNotEmpty() }
+        sp.getString("recents", "").orEmpty().split("|").filter { it.isNotEmpty() }
     fun saveRecents(keys: List<String>) { sp.edit().putString("recents", keys.joinToString("|")).apply() }
 
     fun loadWeather(): WeatherInfo? {
@@ -179,7 +188,12 @@ object IconProvider {
     private val cache = LruCache<String, ImageBitmap>(200)
     suspend fun get(app: AppEntry): ImageBitmap =
         cache.get(app.key) ?: withContext(Dispatchers.Default) {
-            app.info.getIcon(0).toBitmap(128, 128).asImageBitmap().also { cache.put(app.key, it) }
+            val bmp = try {
+                app.info.getIcon(0).toBitmap(128, 128)
+            } catch (e: Exception) {
+                ColorDrawable(0xFFBDBDBD.toInt()).toBitmap(128, 128)   // grey fallback tile
+            }
+            bmp.asImageBitmap().also { cache.put(app.key, it) }
         }
 }
 
@@ -232,11 +246,18 @@ suspend fun getApproxLocation(ctx: Context): Location? {
     }.maxByOrNull { it.time }
     if (last != null) return last
     if (Build.VERSION.SDK_INT >= 30) {
-        return suspendCoroutine { cont ->
-            try {
-                lm.getCurrentLocation(LocationManager.NETWORK_PROVIDER, null, ctx.mainExecutor) { cont.resume(it) }
-            } catch (e: Exception) {
-                cont.resume(null)
+        return withTimeoutOrNull(10_000L) {
+            if (!lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) return@withTimeoutOrNull null
+            suspendCancellableCoroutine<Location?> { cont ->
+                val signal = CancellationSignal()
+                cont.invokeOnCancellation { signal.cancel() }
+                try {
+                    lm.getCurrentLocation(LocationManager.NETWORK_PROVIDER, signal, ctx.mainExecutor) {
+                        if (cont.isActive) cont.resume(it)
+                    }
+                } catch (e: Exception) {
+                    if (cont.isActive) cont.resume(null)
+                }
             }
         }
     }
@@ -244,18 +265,26 @@ suspend fun getApproxLocation(ctx: Context): Location? {
 }
 
 suspend fun fetchWeather(lat: Double, lon: Double): WeatherInfo? = withContext(Dispatchers.IO) {
+    var conn: HttpURLConnection? = null
     try {
         // Coordinates rounded to ~1 km before leaving the phone
         val la = Math.round(lat * 100) / 100.0
         val lo = Math.round(lon * 100) / 100.0
         val url = URL("https://api.open-meteo.com/v1/forecast?latitude=$la&longitude=$lo&current=temperature_2m,weather_code")
         val c = url.openConnection() as HttpURLConnection
+        conn = c
         c.connectTimeout = 8000
         c.readTimeout = 8000
         val text = c.inputStream.bufferedReader().use { it.readText() }
         val cur = JSONObject(text).getJSONObject("current")
         WeatherInfo(cur.getDouble("temperature_2m"), cur.getInt("weather_code"), System.currentTimeMillis())
-    } catch (e: Exception) { null }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    } finally {
+        conn?.disconnect()
+    }
 }
 
 fun weatherEmoji(code: Int): String = when (code) {
@@ -330,6 +359,18 @@ fun NikoApp(homeSignal: Int = 0) {
         fetchWeather(loc.latitude, loc.longitude)?.let { weather = it; prefs.saveWeather(it) }
     }
 
+    // Drop saved dock/recents entries for apps that no longer exist
+    LaunchedEffect(apps) {
+        if (apps.isEmpty()) return@LaunchedEffect
+        val valid = apps.map { it.key }.toSet()
+        pinnedKeys?.let { ks ->
+            val cleaned = ks.filter { it in valid }
+            if (cleaned.size != ks.size) { pinnedKeys = cleaned; prefs.savePinned(cleaned) }
+        }
+        val rc = recentKeys.filter { it in valid }
+        if (rc.size != recentKeys.size) { recentKeys = rc; prefs.saveRecents(rc) }
+    }
+
     // ----- Dock -----
     val defaultDock = remember(apps) { defaultDockApps(ctx, apps) }
     val pinnedApps = remember(apps, pinnedKeys) {
@@ -376,7 +417,11 @@ fun NikoApp(homeSignal: Int = 0) {
             return
         }
         val svc = NikoAccessibilityService.instance
-        if (svc == null) needPermission = true else svc.performGlobalAction(action)
+        if (svc == null) {
+            needPermission = true
+        } else if (!svc.performGlobalAction(action)) {
+            Toast.makeText(ctx, "Android didn't allow that action", Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun openSafely(intent: Intent) {
@@ -611,7 +656,10 @@ fun DockItem(
         AppIcon(app, showLabel = false, modifier = Modifier.fillMaxWidth(), onClick = onClick,
             onLongClick = { menu = true }, iconSize = iconSize)
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(removeLabel) }, onClick = { menu = false; onRemove() })
+            DropdownMenuItem(
+                text = { Text(removeLabel) },
+                leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null) },
+                onClick = { menu = false; onRemove() })
         }
     }
 }
@@ -636,7 +684,7 @@ fun Drawer(
         if (query.isBlank()) apps else apps.filter { it.label.contains(query, ignoreCase = true) }
     }
     val letters = remember(filtered) {
-        filtered.map { it.label.first().uppercaseChar() }.filter { it.isLetter() }.distinct()
+        filtered.mapNotNull { it.label.firstOrNull()?.uppercaseChar() }.filter { it.isLetter() }.distinct()
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
@@ -645,7 +693,7 @@ fun Drawer(
                 .padding(horizontal = 12.dp)
         ) {
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = { gridMode = !gridMode }) { Text(if (gridMode) "Switch to list" else "Switch to grid") }
+                TextButton(onClick = { gridMode = !gridMode; prefs.drawerGrid = gridMode }) { Text(if (gridMode) "Switch to list" else "Switch to grid") }
                 TextButton(onClick = onSettings) { Text("Settings") }
             }
             Row(Modifier.weight(1f)) {
@@ -669,7 +717,7 @@ fun Drawer(
                     letters.forEach { c ->
                         Box(
                             Modifier.weight(1f).fillMaxWidth().clickable {
-                                val i = filtered.indexOfFirst { it.label.first().uppercaseChar() == c }
+                                val i = filtered.indexOfFirst { it.label.firstOrNull()?.uppercaseChar() == c }
                                 if (i >= 0) scope.launch {
                                     if (gridMode) gridState.scrollToItem(i) else listState.scrollToItem(i)
                                 }
@@ -706,9 +754,20 @@ fun DrawerApp(
         if (asRow) AppRow(app, onLaunch) { menu = true }
         else AppIcon(app, true, onClick = onLaunch, onLongClick = { menu = true })
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text("Pin to dock") }, onClick = { menu = false; onPin() })
-            DropdownMenuItem(text = { Text("App info") }, onClick = { menu = false; onInfo() })
-            DropdownMenuItem(text = { Text("Uninstall") }, onClick = { menu = false; onUninstall() })
+            DropdownMenuItem(
+                text = { Text("Pin to dock") },
+                leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                onClick = { menu = false; onPin() })
+            DropdownMenuItem(
+                text = { Text("App info") },
+                leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
+                onClick = { menu = false; onInfo() })
+            DropdownMenuItem(
+                text = { Text("Uninstall") },
+                leadingIcon = {
+                    Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                },
+                onClick = { menu = false; onUninstall() })
         }
     }
 }
