@@ -3,6 +3,10 @@ package com.niko.launcher
 import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.MediaStore
 import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
 import android.os.Build
@@ -94,6 +98,25 @@ object IconProvider {
         }
 }
 
+// Default dock: Phone, Messages, Browser, Camera (if found), then other apps. Never Niko itself.
+fun defaultDockApps(ctx: Context, apps: List<AppEntry>): List<AppEntry> {
+    val pm = ctx.packageManager
+    val intents = listOf(
+        Intent(Intent.ACTION_DIAL),
+        Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")),
+        Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE),
+        Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+    )
+    val picked = intents
+        .mapNotNull { pm.resolveActivity(it, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName }
+        .filter { it != "android" }
+        .distinct()
+        .mapNotNull { pkg -> apps.firstOrNull { it.component.packageName == pkg } }
+    val pickedKeys = picked.map { it.key }.toSet()
+    val rest = apps.filter { it.component.packageName != ctx.packageName && it.key !in pickedKeys }
+    return (picked + rest).take(4)
+}
+
 // ---------- Root ----------
 @Composable
 fun NikoApp() {
@@ -127,7 +150,7 @@ fun NikoApp() {
 
     val dockApps = remember(apps, dockKeys) {
         val chosen = dockKeys.mapNotNull { k -> apps.firstOrNull { it.key == k } }
-        (if (chosen.isEmpty()) apps.take(4) else chosen).take(4)
+        (if (chosen.isEmpty()) defaultDockApps(ctx, apps) else chosen).take(4)
     }
 
     fun launch(app: AppEntry) = la.startMainActivity(app.component, app.user, null, null)
@@ -258,7 +281,7 @@ fun Drawer(
         filtered.map { it.label.first().uppercaseChar() }.filter { it.isLetter() }.distinct()
     }
 
-    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)) {
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars).padding(horizontal = 12.dp)) {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
