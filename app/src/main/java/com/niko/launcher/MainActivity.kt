@@ -78,10 +78,18 @@ import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
 
 class MainActivity : ComponentActivity() {
+    // Bumped every time the Home button is pressed while Niko is already running
+    private var homeSignal by mutableStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { NikoTheme { NikoApp() } }
+        setContent { NikoTheme { NikoApp(homeSignal) } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.hasCategory(Intent.CATEGORY_HOME)) homeSignal++
     }
 }
 
@@ -264,7 +272,7 @@ fun weatherEmoji(code: Int): String = when (code) {
 
 // ---------- Root ----------
 @Composable
-fun NikoApp() {
+fun NikoApp(homeSignal: Int = 0) {
     val ctx = LocalContext.current
     val la = remember { ctx.getSystemService(LauncherApps::class.java) }
     val repo = remember { AppRepo(ctx) }
@@ -383,6 +391,12 @@ fun NikoApp() {
     fun uninstall(app: AppEntry) {
         drawerOpen = false
         openSafely(Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.component.packageName}")))
+    }
+
+    // Home button: close drawer/settings and return to the home screen
+    LaunchedEffect(homeSignal) {
+        drawerOpen = false
+        settingsOpen = false
     }
 
     BackHandler(enabled = settingsOpen || drawerOpen) {
@@ -626,14 +640,11 @@ fun Drawer(
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars).padding(horizontal = 12.dp)) {
-            OutlinedTextField(
-                value = query, onValueChange = { query = it },
-                placeholder = { Text("Search apps") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                shape = RoundedCornerShape(24.dp)
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Column(
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars).imePadding()
+                .padding(horizontal = 12.dp)
+        ) {
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = { gridMode = !gridMode }) { Text(if (gridMode) "Switch to list" else "Switch to grid") }
                 TextButton(onClick = onSettings) { Text("Settings") }
             }
@@ -673,6 +684,13 @@ fun Drawer(
             Text("Long-press an app for options", fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
                 modifier = Modifier.padding(vertical = 6.dp))
+            // Search bar at the bottom, within thumb reach; rises above the keyboard
+            OutlinedTextField(
+                value = query, onValueChange = { query = it },
+                placeholder = { Text("Search apps") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                shape = RoundedCornerShape(24.dp)
+            )
         }
     }
 }
