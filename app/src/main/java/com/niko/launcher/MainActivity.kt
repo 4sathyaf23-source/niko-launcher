@@ -129,7 +129,7 @@ class NikoPrefs(ctx: Context) {
     var showDock by BoolPref(sp, "show_dock", true)
     var haptic by BoolPref(sp, "haptic", true)
     var drawerGrid by BoolPref(sp, "drawer_grid", true)
-    var dockMode by StrPref(sp, "dock_mode", "pinned")   // pinned | recents | both
+    var showRecents by BoolPref(sp, "show_recents", true)
     var tempUnit by StrPref(sp, "temp_unit", "C")        // C | F
 
     // null = never customised (use smart default)
@@ -330,11 +330,9 @@ fun NikoApp() {
     val recentApps = remember(apps, recentKeys) {
         recentKeys.mapNotNull { k -> apps.firstOrNull { it.key == k } }
     }
-    val dockApps = when (prefs.dockMode) {
-        "recents" -> recentApps.ifEmpty { defaultDock }
-        "both" -> pinnedApps + recentApps.filter { r -> pinnedApps.none { it.key == r.key } }
-        else -> pinnedApps
-    }.take(5)
+    val dockApps = pinnedApps.take(5)
+    // Separate recents dock: recently opened apps that aren't already pinned
+    val recentDockApps = recentApps.filter { r -> dockApps.none { it.key == r.key } }.take(5)
 
     fun tick() { if (prefs.haptic) haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
 
@@ -357,6 +355,9 @@ fun NikoApp() {
         val list = pinnedApps.map { it.key }.filter { it != app.key }
         pinnedKeys = list
         prefs.savePinned(list)
+    }
+
+    fun removeFromRecents(app: AppEntry) {
         recentKeys = recentKeys.filter { it != app.key }
         prefs.saveRecents(recentKeys)
     }
@@ -453,6 +454,21 @@ fun NikoApp() {
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                 fontSize = 12.sp
             )
+            if (prefs.showRecents && recentDockApps.isNotEmpty()) {
+                Surface(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 4.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
+                ) {
+                    Row(Modifier.padding(horizontal = 8.dp, vertical = 2.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        recentDockApps.forEach { app ->
+                            DockItem(app, Modifier.weight(1f), onClick = { launch(app) },
+                                onRemove = { removeFromRecents(app) },
+                                removeLabel = "Remove from recents", iconSize = 44.dp)
+                        }
+                    }
+                }
+            }
             if (prefs.showDock && dockApps.isNotEmpty()) {
                 Surface(
                     Modifier.fillMaxWidth().padding(12.dp),
@@ -571,13 +587,17 @@ fun ClockWidget(prefs: NikoPrefs, weather: WeatherInfo?, onClockTap: () -> Unit,
 
 // ---------- Dock item with remove menu ----------
 @Composable
-fun DockItem(app: AppEntry, modifier: Modifier, onClick: () -> Unit, onRemove: () -> Unit) {
+fun DockItem(
+    app: AppEntry, modifier: Modifier, onClick: () -> Unit, onRemove: () -> Unit,
+    removeLabel: String = "Remove from dock",
+    iconSize: androidx.compose.ui.unit.Dp = 56.dp
+) {
     var menu by remember { mutableStateOf(false) }
     Box(modifier) {
         AppIcon(app, showLabel = false, modifier = Modifier.fillMaxWidth(), onClick = onClick,
-            onLongClick = { menu = true })
+            onLongClick = { menu = true }, iconSize = iconSize)
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text("Remove from dock") }, onClick = { menu = false; onRemove() })
+            DropdownMenuItem(text = { Text(removeLabel) }, onClick = { menu = false; onRemove() })
         }
     }
 }
@@ -694,10 +714,9 @@ fun SettingsScreen(prefs: NikoPrefs, onBack: () -> Unit, onWeatherToggle: (Boole
             ChoiceRow("Temperature unit", listOf("C" to "°C", "F" to "°F"), prefs.tempUnit) { prefs.tempUnit = it }
 
             SectionTitle("Dock")
-            SwitchRow("Show dock", prefs.showDock) { prefs.showDock = it }
-            ChoiceRow("Dock shows", listOf("pinned" to "Pinned", "recents" to "Recents", "both" to "Both"),
-                prefs.dockMode) { prefs.dockMode = it }
-            Text("Pin apps from the long-press menu in the drawer (up to 5). Long-press a dock icon to remove it.",
+            SwitchRow("Show pinned dock", prefs.showDock) { prefs.showDock = it }
+            SwitchRow("Show recents dock", prefs.showRecents) { prefs.showRecents = it }
+            Text("Pin apps from the long-press menu in the drawer (up to 5). Recents shows the last apps you opened from Niko. Long-press a dock icon to remove it.",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
 
             SectionTitle("Drawer")
@@ -744,14 +763,15 @@ fun ChoiceRow(label: String, options: List<Pair<String, String>>, selected: Stri
 @Composable
 fun AppIcon(
     app: AppEntry, showLabel: Boolean, modifier: Modifier = Modifier,
-    onClick: () -> Unit, onLongClick: () -> Unit = {}
+    onClick: () -> Unit, onLongClick: () -> Unit = {},
+    iconSize: androidx.compose.ui.unit.Dp = 56.dp
 ) {
     val icon by produceState<ImageBitmap?>(null, app.key) { value = IconProvider.get(app) }
     Column(
         modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick).padding(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        icon?.let { Image(it, app.label, Modifier.size(56.dp)) } ?: Spacer(Modifier.size(56.dp))
+        icon?.let { Image(it, app.label, Modifier.size(iconSize)) } ?: Spacer(Modifier.size(iconSize))
         if (showLabel) Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
     }
 }
