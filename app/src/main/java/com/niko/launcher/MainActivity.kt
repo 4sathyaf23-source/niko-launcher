@@ -14,6 +14,7 @@ import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
+import android.graphics.BitmapFactory
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -23,6 +24,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.text.format.DateFormat
 import android.util.LruCache
+import android.util.Xml
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -32,8 +34,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
@@ -57,10 +61,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -72,6 +78,9 @@ import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -79,6 +88,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
+import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -149,6 +160,10 @@ class NikoPrefs(ctx: Context) {
     var haptic by BoolPref(sp, "haptic", true)
     var drawerGrid by BoolPref(sp, "drawer_grid", true)
     var setupDone by BoolPref(sp, "setup_done", false)
+    var showNews by BoolPref(sp, "show_news", true)       // swipe right
+    var showVideos by BoolPref(sp, "show_videos", true)   // swipe left
+    var newsFeeds by StrPref(sp, "news_feeds", DEFAULT_NEWS.joinToString("\n"))
+    var videoFeeds by StrPref(sp, "video_feeds", DEFAULT_VIDEOS.joinToString("\n"))
     var showRecents by BoolPref(sp, "show_recents", true)
     var tempUnit by StrPref(sp, "temp_unit", "C")        // C | F
 
@@ -311,6 +326,144 @@ fun weatherEmoji(code: Int): String = when (code) {
     else -> "🌡️"
 }
 
+// ---------- News & videos (RSS / Atom, no account, no tracking) ----------
+val DEFAULT_NEWS = listOf(
+    "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "https://www.thehindu.com/news/national/feeder/default.rss",
+    "https://www.aljazeera.com/xml/rss/all.xml"
+)
+val DEFAULT_VIDEOS = listOf(
+    "https://www.youtube.com/feeds/videos.xml?channel_id=UC16niRr50-MSBwiO3YDb3RA",  // BBC News
+    "https://www.youtube.com/feeds/videos.xml?channel_id=UCNye-wNBqNL5ZzHSJj3l8Bg",  // Al Jazeera English
+    "https://www.youtube.com/feeds/videos.xml?channel_id=UCknLrEdhRCp1aegoMqRaCZg"   // DW News
+)
+
+data class FeedItem(val title: String, val link: String, val source: String, val time: Long, val thumb: String?)
+
+fun feedList(s: String): List<String> = s.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+
+fun normalizeFeedInput(raw: String, video: Boolean): String? {
+    val t = raw.trim()
+    if (video) {
+        Regex("UC[0-9A-Za-z_-]{22}").find(t)?.let {
+            return "https://www.youtube.com/feeds/videos.xml?channel_id=${it.value}"
+        }
+    }
+    return if (t.startsWith("https://")) t else null
+}
+
+fun parseDate(s: String): Long {
+    if (s.isEmpty()) return 0L
+    val formats = listOf(
+        "EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz",
+        "yyyy-MM-dd'T'HH:mm:ssXXX", "yyyy-MM-dd'T'HH:mm:ss.SSSXXX"
+    )
+    for (f in formats) {
+        try {
+            val t = SimpleDateFormat(f, Locale.US).parse(s)?.time
+            if (t != null) return t
+        } catch (e: Exception) {}
+    }
+    return 0L
+}
+
+fun timeAgo(ms: Long): String {
+    if (ms <= 0L) return ""
+    val mins = (System.currentTimeMillis() - ms) / 60_000L
+    return when {
+        mins < 1 -> "just now"
+        mins < 60 -> "${mins}m ago"
+        mins < 60 * 24 -> "${mins / 60}h ago"
+        else -> "${mins / (60 * 24)}d ago"
+    }
+}
+
+fun parseFeed(xml: String): List<FeedItem> {
+    val out = mutableListOf<FeedItem>()
+    try {
+        val p = Xml.newPullParser()
+        p.setInput(StringReader(xml))
+        var feedTitle = ""
+        var inItem = false
+        var title = ""; var link = ""; var date = ""; var videoId = ""
+        var ev = p.eventType
+        while (ev != XmlPullParser.END_DOCUMENT) {
+            if (ev == XmlPullParser.START_TAG) {
+                val n = p.name
+                if (n == "item" || n == "entry") {
+                    inItem = true; title = ""; link = ""; date = ""; videoId = ""
+                } else if (n == "title") {
+                    val t = p.nextText().trim()
+                    if (inItem) title = t else if (feedTitle.isEmpty()) feedTitle = t
+                } else if (inItem) {
+                    when (n) {
+                        "link" -> {
+                            val href = p.getAttributeValue(null, "href")
+                            if (href != null) {
+                                val rel = p.getAttributeValue(null, "rel")
+                                if (rel == null || rel == "alternate") link = href
+                            } else link = p.nextText().trim()
+                        }
+                        "pubDate", "published", "dc:date" -> date = p.nextText().trim()
+                        "updated" -> if (date.isEmpty()) date = p.nextText().trim()
+                        "yt:videoId" -> videoId = p.nextText().trim()
+                    }
+                }
+            } else if (ev == XmlPullParser.END_TAG && (p.name == "item" || p.name == "entry")) {
+                if (title.isNotEmpty() && link.isNotEmpty()) {
+                    val thumb = if (videoId.isNotEmpty()) "https://i.ytimg.com/vi/$videoId/mqdefault.jpg" else null
+                    out.add(FeedItem(title, link, feedTitle, parseDate(date), thumb))
+                }
+                inItem = false
+            }
+            ev = p.next()
+        }
+    } catch (e: Exception) {}
+    return out
+}
+
+suspend fun fetchFeed(url: String): List<FeedItem> = withContext(Dispatchers.IO) {
+    var conn: HttpURLConnection? = null
+    try {
+        val c = URL(url).openConnection() as HttpURLConnection
+        conn = c
+        c.connectTimeout = 8000
+        c.readTimeout = 8000
+        c.setRequestProperty("User-Agent", "NikoLauncher/1.0")
+        parseFeed(c.inputStream.bufferedReader().use { it.readText() }).take(15)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        emptyList()
+    } finally {
+        conn?.disconnect()
+    }
+}
+
+suspend fun fetchAll(urls: List<String>): List<FeedItem> = coroutineScope {
+    urls.map { async { fetchFeed(it) } }.awaitAll().flatten()
+        .sortedByDescending { it.time }.take(60)
+}
+
+object ThumbCache { val cache = LruCache<String, ImageBitmap>(60) }
+
+suspend fun loadThumb(url: String): ImageBitmap? = withContext(Dispatchers.IO) {
+    var conn: HttpURLConnection? = null
+    try {
+        val c = URL(url).openConnection() as HttpURLConnection
+        conn = c
+        c.connectTimeout = 8000
+        c.readTimeout = 8000
+        BitmapFactory.decodeStream(c.inputStream)?.asImageBitmap()?.also { ThumbCache.cache.put(url, it) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    } finally {
+        conn?.disconnect()
+    }
+}
+
 // ---------- Root ----------
 @Composable
 fun NikoApp(homeSignal: Int = 0) {
@@ -332,6 +485,17 @@ fun NikoApp(homeSignal: Int = 0) {
     var isDefault by remember { mutableStateOf(isDefaultLauncher(ctx)) }
     var accEnabled by remember { mutableStateOf(isAccessibilityEnabled(ctx)) }
     var setupOpen by remember { mutableStateOf(!prefs.setupDone) }
+    var newsOpen by remember { mutableStateOf(false) }
+    var videosOpen by remember { mutableStateOf(false) }
+    var newsItems by remember { mutableStateOf(emptyList<FeedItem>()) }
+    var videoItems by remember { mutableStateOf(emptyList<FeedItem>()) }
+    var newsLoading by remember { mutableStateOf(false) }
+    var videosLoading by remember { mutableStateOf(false) }
+    var newsTime by remember { mutableStateOf(0L) }
+    var videosTime by remember { mutableStateOf(0L) }
+    var newsRefresh by remember { mutableStateOf(0) }
+    var videosRefresh by remember { mutableStateOf(0) }
+    var editSources by remember { mutableStateOf<String?>(null) }
 
     val roleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         isDefault = isDefaultLauncher(ctx)
@@ -377,6 +541,24 @@ fun NikoApp(homeSignal: Int = 0) {
         if (cached != null && System.currentTimeMillis() - cached.time < 30 * 60 * 1000L) return@LaunchedEffect
         val loc = getApproxLocation(ctx) ?: return@LaunchedEffect
         fetchWeather(loc.latitude, loc.longitude)?.let { weather = it; prefs.saveWeather(it) }
+    }
+
+    // News and video pages load when opened, at most every 15 minutes (keeps old items if a refresh fails)
+    LaunchedEffect(newsOpen, newsRefresh) {
+        if (!newsOpen) return@LaunchedEffect
+        if (newsItems.isNotEmpty() && System.currentTimeMillis() - newsTime < 15 * 60_000L) return@LaunchedEffect
+        newsLoading = true
+        val items = fetchAll(feedList(prefs.newsFeeds))
+        if (items.isNotEmpty()) { newsItems = items; newsTime = System.currentTimeMillis() }
+        newsLoading = false
+    }
+    LaunchedEffect(videosOpen, videosRefresh) {
+        if (!videosOpen) return@LaunchedEffect
+        if (videoItems.isNotEmpty() && System.currentTimeMillis() - videosTime < 15 * 60_000L) return@LaunchedEffect
+        videosLoading = true
+        val items = fetchAll(feedList(prefs.videoFeeds))
+        if (items.isNotEmpty()) { videoItems = items; videosTime = System.currentTimeMillis() }
+        videosLoading = false
     }
 
     // Drop saved dock/recents entries for apps that no longer exist
@@ -471,11 +653,15 @@ fun NikoApp(homeSignal: Int = 0) {
     LaunchedEffect(homeSignal) {
         drawerOpen = false
         settingsOpen = false
+        newsOpen = false
+        videosOpen = false
     }
 
-    BackHandler(enabled = setupOpen || settingsOpen || drawerOpen) {
+    BackHandler(enabled = setupOpen || settingsOpen || newsOpen || videosOpen || drawerOpen) {
         if (setupOpen) { setupOpen = false; prefs.setupDone = true }
         else if (settingsOpen) settingsOpen = false
+        else if (newsOpen) newsOpen = false
+        else if (videosOpen) videosOpen = false
         else drawerOpen = false
     }
 
@@ -501,6 +687,18 @@ fun NikoApp(homeSignal: Int = 0) {
                         onDragEnd = {
                             if (total < -120f) { tick(); drawerOpen = true }
                             else if (total > 120f) { tick(); globalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS) }
+                        }
+                    )
+                }
+                .pointerInput(Unit) {
+                    // Swipe right → news & articles, swipe left → news videos
+                    var dx = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { dx = 0f },
+                        onHorizontalDrag = { _, d -> dx += d },
+                        onDragEnd = {
+                            if (dx > 150f && prefs.showNews) { tick(); newsOpen = true }
+                            else if (dx < -150f && prefs.showVideos) { tick(); videosOpen = true }
                         }
                     )
                 }
@@ -586,11 +784,31 @@ fun NikoApp(homeSignal: Int = 0) {
             )
         }
 
+        if (newsOpen) {
+            FeedScreen(
+                title = "News & articles", items = newsItems, loading = newsLoading, video = false,
+                onOpen = { openSafely(Intent(Intent.ACTION_VIEW, Uri.parse(it.link))) },
+                onClose = { newsOpen = false },
+                onRefresh = { newsTime = 0L; newsRefresh++ },
+                onSources = { editSources = "news" }
+            )
+        }
+        if (videosOpen) {
+            FeedScreen(
+                title = "News videos", items = videoItems, loading = videosLoading, video = true,
+                onOpen = { openSafely(Intent(Intent.ACTION_VIEW, Uri.parse(it.link))) },
+                onClose = { videosOpen = false },
+                onRefresh = { videosTime = 0L; videosRefresh++ },
+                onSources = { editSources = "videos" }
+            )
+        }
+
         if (settingsOpen) {
             SettingsScreen(
                 prefs = prefs,
                 onBack = { settingsOpen = false },
                 onRunSetup = { settingsOpen = false; setupOpen = true },
+                onEditSources = { editSources = it },
                 onWeatherToggle = { enable ->
                     if (!enable) prefs.showWeather = false
                     else if (hasLocationPermission(ctx)) { prefs.showWeather = true; refreshTick++ }
@@ -598,6 +816,26 @@ fun NikoApp(homeSignal: Int = 0) {
                 }
             )
         }
+    }
+
+    editSources?.let { kind ->
+        val isVideo = kind == "videos"
+        FeedSourcesDialog(
+            title = if (isVideo) "Video channels" else "News sources",
+            hint = if (isVideo) "youtube.com/channel/UC… link" else "RSS feed link (https://…)",
+            feeds = feedList(if (isVideo) prefs.videoFeeds else prefs.newsFeeds),
+            isVideo = isVideo,
+            onChange = { list ->
+                val text = list.joinToString("\n")
+                if (isVideo) { prefs.videoFeeds = text; videosTime = 0L; videosRefresh++ }
+                else { prefs.newsFeeds = text; newsTime = 0L; newsRefresh++ }
+            },
+            onReset = {
+                if (isVideo) { prefs.videoFeeds = DEFAULT_VIDEOS.joinToString("\n"); videosTime = 0L; videosRefresh++ }
+                else { prefs.newsFeeds = DEFAULT_NEWS.joinToString("\n"); newsTime = 0L; newsRefresh++ }
+            },
+            onDismiss = { editSources = null }
+        )
     }
 
     if (setupOpen) {
@@ -874,6 +1112,106 @@ fun DrawerApp(
     }
 }
 
+// ---------- News & video pages ----------
+@Composable
+fun ThumbImage(url: String, modifier: Modifier) {
+    val img by produceState<ImageBitmap?>(ThumbCache.cache.get(url), url) {
+        if (value == null) value = loadThumb(url)
+    }
+    Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant)) {
+        img?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+    }
+}
+
+@Composable
+fun FeedRow(item: FeedItem, video: Boolean, onOpen: (FeedItem) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onOpen(item) }.padding(horizontal = 16.dp, vertical = 10.dp)
+    ) {
+        if (video && item.thumb != null) {
+            ThumbImage(item.thumb, Modifier.width(140.dp).height(79.dp).clip(RoundedCornerShape(10.dp)))
+            Spacer(Modifier.width(12.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(item.title, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp,
+                fontWeight = FontWeight.Medium)
+            Text(listOf(item.source, timeAgo(item.time)).filter { it.isNotEmpty() }.joinToString(" · "),
+                Modifier.padding(top = 2.dp), fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+fun FeedScreen(
+    title: String, items: List<FeedItem>, loading: Boolean, video: Boolean,
+    onOpen: (FeedItem) -> Unit, onClose: () -> Unit, onRefresh: () -> Unit, onSources: () -> Unit
+) {
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onClose) { Text("‹ Back") }
+                Text(title, Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                TextButton(onClick = onRefresh) { Text("Refresh") }
+                TextButton(onClick = onSources) { Text("Sources") }
+            }
+            if (loading && items.isEmpty()) {
+                Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            } else if (items.isEmpty()) {
+                Text("Nothing to show. Check your connection, or tap Sources to change what Niko loads.",
+                    Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            LazyColumn(Modifier.weight(1f)) {
+                items(items) { item -> FeedRow(item, video, onOpen) }
+            }
+        }
+    }
+}
+
+@Composable
+fun FeedSourcesDialog(
+    title: String, hint: String, feeds: List<String>, isVideo: Boolean,
+    onChange: (List<String>) -> Unit, onReset: () -> Unit, onDismiss: () -> Unit
+) {
+    var input by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                feeds.forEach { f ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(f.removePrefix("https://"), Modifier.weight(1f), fontSize = 12.sp,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        TextButton(onClick = { onChange(feeds - f) }) { Text("✕") }
+                    }
+                }
+                OutlinedTextField(
+                    value = input, onValueChange = { input = it; error = false },
+                    label = { Text(hint) }, singleLine = true, isError = error,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                )
+                if (error) Text(
+                    if (isVideo) "Paste a youtube.com/channel/UC… link or a feed link."
+                    else "Paste an https:// RSS feed link.",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.error
+                )
+                Row {
+                    TextButton(onClick = {
+                        val n = normalizeFeedInput(input, isVideo)
+                        if (n == null) error = true else { onChange(feeds + n); input = "" }
+                    }) { Text("Add") }
+                    TextButton(onClick = onReset) { Text("Reset defaults") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+    )
+}
+
 // ---------- First-run setup ----------
 @Composable
 fun SetupStep(title: String, description: String, done: Boolean, content: @Composable () -> Unit) {
@@ -946,7 +1284,10 @@ fun SetupScreen(
 
 // ---------- Settings ----------
 @Composable
-fun SettingsScreen(prefs: NikoPrefs, onBack: () -> Unit, onRunSetup: () -> Unit, onWeatherToggle: (Boolean) -> Unit) {
+fun SettingsScreen(
+    prefs: NikoPrefs, onBack: () -> Unit, onRunSetup: () -> Unit,
+    onEditSources: (String) -> Unit, onWeatherToggle: (Boolean) -> Unit
+) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
         Column(
             Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)
@@ -971,9 +1312,20 @@ fun SettingsScreen(prefs: NikoPrefs, onBack: () -> Unit, onRunSetup: () -> Unit,
             SectionTitle("Drawer")
             SwitchRow("Open drawer in grid view", prefs.drawerGrid) { prefs.drawerGrid = it }
 
+            SectionTitle("Swipe pages")
+            SwitchRow("Swipe right: news & articles", prefs.showNews) { prefs.showNews = it }
+            SwitchRow("Swipe left: news videos", prefs.showVideos) { prefs.showVideos = it }
+            Row {
+                TextButton(onClick = { onEditSources("news") }) { Text("News sources") }
+                TextButton(onClick = { onEditSources("videos") }) { Text("Video channels") }
+            }
+            Text("These pages contact only the sources you choose, and only when you open them. " +
+                 "Articles open in your browser and videos in YouTube.",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+
             SectionTitle("Gestures")
             SwitchRow("Haptic feedback", prefs.haptic) { prefs.haptic = it }
-            Text("Swipe up: apps · Swipe down: notifications · Double-tap: lock · Long-press: settings",
+            Text("Swipe up: apps · Swipe down: notifications · Swipe right: news · Swipe left: videos · Double-tap: lock · Long-press: settings",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
             TextButton(onClick = onRunSetup) { Text("Run setup again") }
             Spacer(Modifier.height(24.dp))
