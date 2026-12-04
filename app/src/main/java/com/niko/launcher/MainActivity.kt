@@ -374,6 +374,16 @@ fun NikoApp() {
         try { ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) {}
     }
 
+    fun appInfo(app: AppEntry) {
+        openSafely(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${app.component.packageName}")))
+    }
+
+    fun uninstall(app: AppEntry) {
+        drawerOpen = false
+        openSafely(Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.component.packageName}")))
+    }
+
     BackHandler(enabled = settingsOpen || drawerOpen) {
         if (settingsOpen) settingsOpen = false else drawerOpen = false
     }
@@ -464,6 +474,8 @@ fun NikoApp() {
                 apps = apps, prefs = prefs,
                 onLaunch = { launch(it); drawerOpen = false },
                 onPin = { pin(it) },
+                onInfo = { appInfo(it) },
+                onUninstall = { uninstall(it) },
                 onSettings = { settingsOpen = true }
             )
         }
@@ -577,6 +589,8 @@ fun Drawer(
     prefs: NikoPrefs,
     onLaunch: (AppEntry) -> Unit,
     onPin: (AppEntry) -> Unit,
+    onInfo: (AppEntry) -> Unit,
+    onUninstall: (AppEntry) -> Unit,
     onSettings: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
@@ -608,12 +622,14 @@ fun Drawer(
                     if (gridMode) {
                         LazyVerticalGrid(GridCells.Fixed(4), state = gridState) {
                             gridItems(filtered, key = { it.key }) { app ->
-                                AppIcon(app, true, onClick = { onLaunch(app) }, onLongClick = { onPin(app) })
+                                DrawerApp(app, false, { onLaunch(app) }, { onPin(app) }, { onInfo(app) }, { onUninstall(app) })
                             }
                         }
                     } else {
                         LazyColumn(state = listState) {
-                            items(filtered, key = { it.key }) { app -> AppRow(app, { onLaunch(app) }, { onPin(app) }) }
+                            items(filtered, key = { it.key }) { app ->
+                                DrawerApp(app, true, { onLaunch(app) }, { onPin(app) }, { onInfo(app) }, { onUninstall(app) })
+                            }
                         }
                     }
                 }
@@ -634,9 +650,27 @@ fun Drawer(
                     }
                 }
             }
-            Text("Long-press an app to pin it to the dock", fontSize = 11.sp,
+            Text("Long-press an app for options", fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
                 modifier = Modifier.padding(vertical = 6.dp))
+        }
+    }
+}
+
+// ---------- Drawer app with long-press menu ----------
+@Composable
+fun DrawerApp(
+    app: AppEntry, asRow: Boolean,
+    onLaunch: () -> Unit, onPin: () -> Unit, onInfo: () -> Unit, onUninstall: () -> Unit
+) {
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        if (asRow) AppRow(app, onLaunch) { menu = true }
+        else AppIcon(app, true, onClick = onLaunch, onLongClick = { menu = true })
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text("Pin to dock") }, onClick = { menu = false; onPin() })
+            DropdownMenuItem(text = { Text("App info") }, onClick = { menu = false; onInfo() })
+            DropdownMenuItem(text = { Text("Uninstall") }, onClick = { menu = false; onUninstall() })
         }
     }
 }
@@ -663,7 +697,7 @@ fun SettingsScreen(prefs: NikoPrefs, onBack: () -> Unit, onWeatherToggle: (Boole
             SwitchRow("Show dock", prefs.showDock) { prefs.showDock = it }
             ChoiceRow("Dock shows", listOf("pinned" to "Pinned", "recents" to "Recents", "both" to "Both"),
                 prefs.dockMode) { prefs.dockMode = it }
-            Text("Pin apps by long-pressing them in the drawer (up to 5). Long-press a dock icon to remove it.",
+            Text("Pin apps from the long-press menu in the drawer (up to 5). Long-press a dock icon to remove it.",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
 
             SectionTitle("Drawer")
