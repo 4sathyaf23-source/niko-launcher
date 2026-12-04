@@ -56,6 +56,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -340,7 +341,7 @@ fun NikoApp(homeSignal: Int = 0) {
     }
 
     DisposableEffect(Unit) {
-        val act = ctx as ComponentActivity
+        val act = ctx as? ComponentActivity ?: return@DisposableEffect onDispose {}
         val obs = LifecycleEventObserver { _, e ->
             if (e == Lifecycle.Event.ON_RESUME) {
                 isDefault = isDefaultLauncher(ctx)
@@ -352,8 +353,10 @@ fun NikoApp(homeSignal: Int = 0) {
         onDispose { act.lifecycle.removeObserver(obs) }
     }
 
+    val loadScope = rememberCoroutineScope()
     DisposableEffect(Unit) {
-        fun reload() { apps = repo.load() }
+        // Load the app list off the main thread so launching and package changes stay smooth
+        fun reload() { loadScope.launch { apps = withContext(Dispatchers.IO) { repo.load() } } }
         reload()
         val cb = object : LauncherApps.Callback() {
             override fun onPackageRemoved(p: String?, u: UserHandle?) = reload()
@@ -441,7 +444,11 @@ fun NikoApp(homeSignal: Int = 0) {
     }
 
     fun openSafely(intent: Intent) {
-        try { ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) {}
+        try {
+            ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "No app found to open that", Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun appInfo(app: AppEntry) {
@@ -715,6 +722,8 @@ fun Drawer(
 ) {
     var query by remember { mutableStateOf("") }
     var gridMode by remember { mutableStateOf(prefs.drawerGrid) }
+    var searchFocused by remember { mutableStateOf(false) }
+    val searching = searchFocused || query.isNotEmpty()   // hide A–Z while typing
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
@@ -751,7 +760,7 @@ fun Drawer(
                     }
                 }
                 // A–Z index: letters share the full height so all of them fit
-                Column(Modifier.fillMaxHeight().width(28.dp)) {
+                if (!searching) Column(Modifier.fillMaxHeight().width(28.dp)) {
                     letters.forEach { c ->
                         Box(
                             Modifier.weight(1f).fillMaxWidth().clickable {
@@ -767,14 +776,15 @@ fun Drawer(
                     }
                 }
             }
-            Text("Long-press an app for options", fontSize = 11.sp,
+            if (!searching) Text("Long-press an app for options", fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
                 modifier = Modifier.padding(vertical = 6.dp))
             // Search bar at the bottom, within thumb reach; rises above the keyboard
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
                 placeholder = { Text("Search apps") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp)
+                    .onFocusChanged { searchFocused = it.isFocused },
                 shape = RoundedCornerShape(24.dp)
             )
         }
