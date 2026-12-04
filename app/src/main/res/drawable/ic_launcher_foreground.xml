@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Left stem + upper arch of "n" (Royal Blue #2563EB) -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M34,36 H41.5 V43 C44.5,38.5 50.5,36 56.5,36 C57.6,36 58.6,36.1 59.5,36.3 L55.2,40.6 C51.2,41.2 46.8,43.5 44.2,47.5 C42.4,50.3 41.5,53.5 41.5,57 V72 H34 Z" />
+
+    <!-- Right arch + leg of "n" (Sky/Ocean Blue #0284C7) -->
+    <path
+        android:fillColor="#0284C7"
+        android:pathData="M62.5,37.3 C69.8,40.2 74,47.2 74,56 V72 H66.5 V56.5 C66.5,48.5 61.5,43.2 54.5,42.5 L59.8,37.2 C60.7,37.1 61.6,37.1 62.5,37.3 Z" />
+
+    <!-- Inner cross & 4 dots motif (Bright Sky Blue #38BDF8) -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M53.2,47 H55.6 V72 H53.2 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M44.5,58.3 H64.3 V60.7 H44.5 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M49.2,52.8 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M59.6,52.8 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M49.2,66.2 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M59.6,66.2 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+</vector>
