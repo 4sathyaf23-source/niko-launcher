@@ -146,6 +146,7 @@ class NikoPrefs(ctx: Context) {
     var showDock by BoolPref(sp, "show_dock", true)
     var haptic by BoolPref(sp, "haptic", true)
     var drawerGrid by BoolPref(sp, "drawer_grid", true)
+    var setupDone by BoolPref(sp, "setup_done", false)
     var showRecents by BoolPref(sp, "show_recents", true)
     var tempUnit by StrPref(sp, "temp_unit", "C")        // C | F
 
@@ -234,6 +235,15 @@ fun defaultLauncherIntent(ctx: Context): Intent {
     return Intent(Settings.ACTION_HOME_SETTINGS)
 }
 
+fun isAccessibilityEnabled(ctx: Context): Boolean {
+    val enabled = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        ?: return false
+    val cn = ComponentName(ctx, NikoAccessibilityService::class.java)
+    return enabled.split(":").any {
+        it.equals(cn.flattenToString(), true) || it.equals(cn.flattenToShortString(), true)
+    }
+}
+
 // ---------- Weather (Open-Meteo, approximate location) ----------
 fun hasLocationPermission(ctx: Context) =
     ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -318,6 +328,8 @@ fun NikoApp(homeSignal: Int = 0) {
     var weather by remember { mutableStateOf(prefs.loadWeather()) }
     var refreshTick by remember { mutableStateOf(0) }
     var isDefault by remember { mutableStateOf(isDefaultLauncher(ctx)) }
+    var accEnabled by remember { mutableStateOf(isAccessibilityEnabled(ctx)) }
+    var setupOpen by remember { mutableStateOf(!prefs.setupDone) }
 
     val roleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         isDefault = isDefaultLauncher(ctx)
@@ -330,7 +342,11 @@ fun NikoApp(homeSignal: Int = 0) {
     DisposableEffect(Unit) {
         val act = ctx as ComponentActivity
         val obs = LifecycleEventObserver { _, e ->
-            if (e == Lifecycle.Event.ON_RESUME) { isDefault = isDefaultLauncher(ctx); refreshTick++ }
+            if (e == Lifecycle.Event.ON_RESUME) {
+                isDefault = isDefaultLauncher(ctx)
+                accEnabled = isAccessibilityEnabled(ctx)
+                refreshTick++
+            }
         }
         act.lifecycle.addObserver(obs)
         onDispose { act.lifecycle.removeObserver(obs) }
@@ -444,8 +460,10 @@ fun NikoApp(homeSignal: Int = 0) {
         settingsOpen = false
     }
 
-    BackHandler(enabled = settingsOpen || drawerOpen) {
-        if (settingsOpen) settingsOpen = false else drawerOpen = false
+    BackHandler(enabled = setupOpen || settingsOpen || drawerOpen) {
+        if (setupOpen) { setupOpen = false; prefs.setupDone = true }
+        else if (settingsOpen) settingsOpen = false
+        else drawerOpen = false
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -559,6 +577,7 @@ fun NikoApp(homeSignal: Int = 0) {
             SettingsScreen(
                 prefs = prefs,
                 onBack = { settingsOpen = false },
+                onRunSetup = { settingsOpen = false; setupOpen = true },
                 onWeatherToggle = { enable ->
                     if (!enable) prefs.showWeather = false
                     else if (hasLocationPermission(ctx)) { prefs.showWeather = true; refreshTick++ }
@@ -566,6 +585,25 @@ fun NikoApp(homeSignal: Int = 0) {
                 }
             )
         }
+    }
+
+    if (setupOpen) {
+        SetupScreen(
+            isDefault = isDefault, accEnabled = accEnabled, weatherOn = prefs.showWeather,
+            onDefault = {
+                try { roleLauncher.launch(defaultLauncherIntent(ctx)) }
+                catch (e: Exception) { openSafely(Intent(Settings.ACTION_HOME_SETTINGS)) }
+            },
+            onAccessibility = { openSafely(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+            onAppInfo = {
+                openSafely(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")))
+            },
+            onWeather = {
+                if (hasLocationPermission(ctx)) { prefs.showWeather = true; refreshTick++ }
+                else weatherExplainer = true
+            },
+            onDone = { setupOpen = false; prefs.setupDone = true }
+        )
     }
 
     if (weatherExplainer) {
@@ -600,8 +638,8 @@ fun NikoApp(homeSignal: Int = 0) {
             confirmButton = {
                 TextButton(onClick = {
                     needPermission = false
-                    openSafely(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                }) { Text("Open Settings") }
+                    setupOpen = true
+                }) { Text("Open setup") }
             },
             dismissButton = { TextButton(onClick = { needPermission = false }) { Text("Not now") } }
         )
@@ -772,9 +810,79 @@ fun DrawerApp(
     }
 }
 
+// ---------- First-run setup ----------
+@Composable
+fun SetupStep(title: String, description: String, done: Boolean, content: @Composable () -> Unit) {
+    Surface(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                if (done) Text("✓ Done", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
+            }
+            Text(description, Modifier.padding(top = 4.dp, bottom = 8.dp), fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!done) content()
+        }
+    }
+}
+
+@Composable
+fun SetupScreen(
+    isDefault: Boolean, accEnabled: Boolean, weatherOn: Boolean,
+    onDefault: () -> Unit, onAccessibility: () -> Unit, onAppInfo: () -> Unit,
+    onWeather: () -> Unit, onDone: () -> Unit
+) {
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+        Column(
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)
+                .verticalScroll(rememberScrollState()).padding(20.dp)
+        ) {
+            Text("Set up Niko", fontSize = 28.sp, fontWeight = FontWeight.Medium)
+            Text("Three quick steps. Every one is optional, and you can run setup again from Settings.",
+                Modifier.padding(top = 4.dp, bottom = 12.dp), fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            SetupStep("1. Make Niko your home app",
+                "So the Home button always brings you back to Niko.", isDefault) {
+                Button(onClick = onDefault) { Text("Set default") }
+            }
+
+            SetupStep("2. Turn on gestures",
+                "Swipe down for notifications and double-tap to lock need the Accessibility permission. " +
+                "Niko never reads your screen.", accEnabled) {
+                Column {
+                    Text(
+                        "a) Tap Open Accessibility, then tap Niko Launcher gestures. If it is greyed out, tap OK.\n" +
+                        "b) Tap Open App info, then the ⋮ menu → Allow restricted settings.\n" +
+                        "c) Go back to Accessibility and switch Niko Launcher gestures on.",
+                        fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                    Row {
+                        Button(onClick = onAccessibility) { Text("Open Accessibility") }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(onClick = onAppInfo) { Text("Open App info") }
+                    }
+                }
+            }
+
+            SetupStep("3. Show weather (optional)",
+                "Uses your approximate location, rounded to about 1 km, only while Niko is open.", weatherOn) {
+                Button(onClick = onWeather) { Text("Turn on weather") }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }
+        }
+    }
+}
+
 // ---------- Settings ----------
 @Composable
-fun SettingsScreen(prefs: NikoPrefs, onBack: () -> Unit, onWeatherToggle: (Boolean) -> Unit) {
+fun SettingsScreen(prefs: NikoPrefs, onBack: () -> Unit, onRunSetup: () -> Unit, onWeatherToggle: (Boolean) -> Unit) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
         Column(
             Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)
@@ -803,6 +911,7 @@ fun SettingsScreen(prefs: NikoPrefs, onBack: () -> Unit, onWeatherToggle: (Boole
             SwitchRow("Haptic feedback", prefs.haptic) { prefs.haptic = it }
             Text("Swipe up: apps · Swipe down: notifications · Double-tap: lock · Long-press: settings",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+            TextButton(onClick = onRunSetup) { Text("Run setup again") }
             Spacer(Modifier.height(24.dp))
         }
     }
