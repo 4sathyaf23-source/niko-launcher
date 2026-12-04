@@ -45,6 +45,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -56,11 +57,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -405,7 +406,12 @@ fun NikoApp(homeSignal: Int = 0) {
     fun tick() { if (prefs.haptic) haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
 
     fun launch(app: AppEntry) {
-        la.startMainActivity(app.component, app.user, null, null)
+        try {
+            la.startMainActivity(app.component, app.user, null, null)
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "Couldn't open ${app.label}", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (app.component.packageName != ctx.packageName) {
             recentKeys = (listOf(app.key) + recentKeys.filter { it != app.key }).take(10)
             prefs.saveRecents(recentKeys)
@@ -710,6 +716,7 @@ fun DockItem(
 }
 
 // ---------- Drawer ----------
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Drawer(
     apps: List<AppEntry>,
@@ -722,8 +729,7 @@ fun Drawer(
 ) {
     var query by remember { mutableStateOf("") }
     var gridMode by remember { mutableStateOf(prefs.drawerGrid) }
-    var searchFocused by remember { mutableStateOf(false) }
-    val searching = searchFocused || query.isNotEmpty()   // hide A–Z while typing
+    val searching = WindowInsets.isImeVisible   // hide A–Z only while the keyboard is actually open
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
@@ -732,6 +738,29 @@ fun Drawer(
     }
     val letters = remember(filtered) {
         filtered.mapNotNull { it.label.firstOrNull()?.uppercaseChar() }.filter { it.isLetter() }.distinct()
+    }
+
+    var activeLetter by remember { mutableStateOf<Char?>(null) }
+    var stripHeight by remember { mutableStateOf(0) }
+    val haptic = LocalHapticFeedback.current
+
+    fun jumpTo(c: Char) {
+        val i = filtered.indexOfFirst { it.label.firstOrNull()?.uppercaseChar() == c }
+        if (i >= 0) scope.launch {
+            if (gridMode) gridState.scrollToItem(i) else listState.scrollToItem(i)
+        }
+    }
+    fun letterAt(y: Float): Char? {
+        if (letters.isEmpty() || stripHeight <= 0) return null
+        val idx = (y / stripHeight * letters.size).toInt().coerceIn(0, letters.size - 1)
+        return letters[idx]
+    }
+    fun select(c: Char?) {
+        if (c != null && c != activeLetter) {
+            activeLetter = c
+            if (prefs.haptic) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            jumpTo(c)
+        }
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
@@ -758,20 +787,46 @@ fun Drawer(
                             }
                         }
                     }
+                    activeLetter?.let { c ->
+                        Surface(
+                            Modifier.align(Alignment.Center).size(76.dp), shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(c.toString(), fontSize = 34.sp, fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer)
+                            }
+                        }
+                    }
                 }
                 // A–Z index: letters share the full height so all of them fit
-                if (!searching) Column(Modifier.fillMaxHeight().width(28.dp)) {
-                    letters.forEach { c ->
-                        Box(
-                            Modifier.weight(1f).fillMaxWidth().clickable {
-                                val i = filtered.indexOfFirst { it.label.firstOrNull()?.uppercaseChar() == c }
-                                if (i >= 0) scope.launch {
-                                    if (gridMode) gridState.scrollToItem(i) else listState.scrollToItem(i)
+                if (!searching) Column(
+                    Modifier.fillMaxHeight().width(36.dp)
+                        .onSizeChanged { stripHeight = it.height }
+                        .pointerInput(letters) {
+                            detectTapGestures(onPress = { off ->
+                                select(letterAt(off.y))
+                                tryAwaitRelease()
+                                activeLetter = null
+                            })
+                        }
+                        .pointerInput(letters, gridMode) {
+                            detectVerticalDragGestures(
+                                onDragStart = { off -> select(letterAt(off.y)) },
+                                onDragEnd = { activeLetter = null },
+                                onDragCancel = { activeLetter = null },
+                                onVerticalDrag = { change, _ ->
+                                    change.consume()
+                                    select(letterAt(change.position.y))
                                 }
-                            },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(c.toString(), fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                            )
+                        }
+                ) {
+                    letters.forEach { c ->
+                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Text(c.toString(), fontSize = 11.sp,
+                                fontWeight = if (c == activeLetter) FontWeight.Bold else FontWeight.Normal,
+                                color = MaterialTheme.colorScheme.primary)
                         }
                     }
                 }
@@ -783,8 +838,7 @@ fun Drawer(
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
                 placeholder = { Text("Search apps") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp)
-                    .onFocusChanged { searchFocused = it.isFocused },
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp),
                 shape = RoundedCornerShape(24.dp)
             )
         }
