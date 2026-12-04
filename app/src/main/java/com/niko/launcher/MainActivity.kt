@@ -1,24 +1,33 @@
 package com.niko.launcher
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.provider.MediaStore
+import android.content.SharedPreferences
 import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.UserHandle
+import android.provider.AlarmClock
+import android.provider.MediaStore
 import android.provider.Settings
+import android.text.format.DateFormat
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -33,7 +42,9 @@ import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -44,13 +55,27 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
+import kotlin.properties.ReadWriteProperty
+import kotlin.reflect.KProperty
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -73,7 +98,59 @@ fun NikoTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-// ---------- Data ----------
+// ---------- Settings storage ----------
+class BoolPref(private val sp: SharedPreferences, private val key: String, def: Boolean) :
+    ReadWriteProperty<Any?, Boolean> {
+    private val state = mutableStateOf(sp.getBoolean(key, def))
+    override fun getValue(thisRef: Any?, property: KProperty<*>): Boolean = state.value
+    override fun setValue(thisRef: Any?, property: KProperty<*>, value: Boolean) {
+        state.value = value
+        sp.edit().putBoolean(key, value).apply()
+    }
+}
+
+class StrPref(private val sp: SharedPreferences, private val key: String, def: String) :
+    ReadWriteProperty<Any?, String> {
+    private val state = mutableStateOf(sp.getString(key, def) ?: def)
+    override fun getValue(thisRef: Any?, property: KProperty<*>): String = state.value
+    override fun setValue(thisRef: Any?, property: KProperty<*>, value: String) {
+        state.value = value
+        sp.edit().putString(key, value).apply()
+    }
+}
+
+data class WeatherInfo(val tempC: Double, val code: Int, val time: Long)
+
+class NikoPrefs(ctx: Context) {
+    private val sp = ctx.getSharedPreferences("niko", Context.MODE_PRIVATE)
+    var showClock by BoolPref(sp, "show_clock", true)
+    var showDate by BoolPref(sp, "show_date", true)
+    var showWeather by BoolPref(sp, "show_weather", false)
+    var showDock by BoolPref(sp, "show_dock", true)
+    var haptic by BoolPref(sp, "haptic", true)
+    var drawerGrid by BoolPref(sp, "drawer_grid", true)
+    var dockMode by StrPref(sp, "dock_mode", "pinned")   // pinned | recents | both
+    var tempUnit by StrPref(sp, "temp_unit", "C")        // C | F
+
+    // null = never customised (use smart default)
+    fun loadPinned(): List<String>? =
+        sp.getString("dock", null)?.split("|")?.filter { it.isNotEmpty() }
+    fun savePinned(keys: List<String>) { sp.edit().putString("dock", keys.joinToString("|")).apply() }
+    fun loadRecents(): List<String> =
+        sp.getString("recents", "")!!.split("|").filter { it.isNotEmpty() }
+    fun saveRecents(keys: List<String>) { sp.edit().putString("recents", keys.joinToString("|")).apply() }
+
+    fun loadWeather(): WeatherInfo? {
+        val t = sp.getLong("w_time", 0L)
+        if (t == 0L) return null
+        return WeatherInfo(sp.getFloat("w_temp", 0f).toDouble(), sp.getInt("w_code", 0), t)
+    }
+    fun saveWeather(w: WeatherInfo) {
+        sp.edit().putFloat("w_temp", w.tempC.toFloat()).putInt("w_code", w.code).putLong("w_time", w.time).apply()
+    }
+}
+
+// ---------- Apps ----------
 data class AppEntry(val info: LauncherActivityInfo) {
     val label: String = info.label.toString()
     val component: ComponentName = info.componentName
@@ -89,7 +166,7 @@ class AppRepo(ctx: Context) {
             .sortedBy { it.label.lowercase() }
 }
 
-// Single place to swap in icon packs / shape overrides in v1.1
+// Single place to swap in icon packs / shape overrides later
 object IconProvider {
     private val cache = LruCache<String, ImageBitmap>(200)
     suspend fun get(app: AppEntry): ImageBitmap =
@@ -117,22 +194,110 @@ fun defaultDockApps(ctx: Context, apps: List<AppEntry>): List<AppEntry> {
     return (picked + rest).take(4)
 }
 
+// ---------- Default launcher ----------
+fun isDefaultLauncher(ctx: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= 29) {
+        return ctx.getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_HOME)
+    }
+    val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+    return ctx.packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)
+        ?.activityInfo?.packageName == ctx.packageName
+}
+
+fun defaultLauncherIntent(ctx: Context): Intent {
+    if (Build.VERSION.SDK_INT >= 29) {
+        val rm = ctx.getSystemService(RoleManager::class.java)
+        if (rm.isRoleAvailable(RoleManager.ROLE_HOME)) return rm.createRequestRoleIntent(RoleManager.ROLE_HOME)
+    }
+    return Intent(Settings.ACTION_HOME_SETTINGS)
+}
+
+// ---------- Weather (Open-Meteo, approximate location) ----------
+fun hasLocationPermission(ctx: Context) =
+    ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+suspend fun getApproxLocation(ctx: Context): Location? {
+    if (!hasLocationPermission(ctx)) return null
+    val lm = ctx.getSystemService(LocationManager::class.java)
+    val last = lm.getProviders(true).mapNotNull {
+        try { lm.getLastKnownLocation(it) } catch (e: Exception) { null }
+    }.maxByOrNull { it.time }
+    if (last != null) return last
+    if (Build.VERSION.SDK_INT >= 30) {
+        return suspendCoroutine { cont ->
+            try {
+                lm.getCurrentLocation(LocationManager.NETWORK_PROVIDER, null, ctx.mainExecutor) { cont.resume(it) }
+            } catch (e: Exception) {
+                cont.resume(null)
+            }
+        }
+    }
+    return null
+}
+
+suspend fun fetchWeather(lat: Double, lon: Double): WeatherInfo? = withContext(Dispatchers.IO) {
+    try {
+        // Coordinates rounded to ~1 km before leaving the phone
+        val la = Math.round(lat * 100) / 100.0
+        val lo = Math.round(lon * 100) / 100.0
+        val url = URL("https://api.open-meteo.com/v1/forecast?latitude=$la&longitude=$lo&current=temperature_2m,weather_code")
+        val c = url.openConnection() as HttpURLConnection
+        c.connectTimeout = 8000
+        c.readTimeout = 8000
+        val text = c.inputStream.bufferedReader().use { it.readText() }
+        val cur = JSONObject(text).getJSONObject("current")
+        WeatherInfo(cur.getDouble("temperature_2m"), cur.getInt("weather_code"), System.currentTimeMillis())
+    } catch (e: Exception) { null }
+}
+
+fun weatherEmoji(code: Int): String = when (code) {
+    0 -> "☀️"
+    1, 2 -> "⛅"
+    3 -> "☁️"
+    45, 48 -> "🌫️"
+    in 51..67 -> "🌧️"
+    in 71..77 -> "❄️"
+    in 80..82 -> "🌦️"
+    in 95..99 -> "⛈️"
+    else -> "🌡️"
+}
+
 // ---------- Root ----------
 @Composable
 fun NikoApp() {
     val ctx = LocalContext.current
     val la = remember { ctx.getSystemService(LauncherApps::class.java) }
     val repo = remember { AppRepo(ctx) }
-    val prefs = remember { ctx.getSharedPreferences("niko", Context.MODE_PRIVATE) }
+    val prefs = remember { NikoPrefs(ctx) }
     val haptic = LocalHapticFeedback.current
 
     var apps by remember { mutableStateOf(emptyList<AppEntry>()) }
-    var dockKeys by remember {
-        mutableStateOf(prefs.getString("dock", "")!!.split("|").filter { it.isNotEmpty() })
-    }
+    var pinnedKeys by remember { mutableStateOf(prefs.loadPinned()) }
+    var recentKeys by remember { mutableStateOf(prefs.loadRecents()) }
     var drawerOpen by remember { mutableStateOf(false) }
-    var showDock by remember { mutableStateOf(true) }
+    var settingsOpen by remember { mutableStateOf(false) }
     var needPermission by remember { mutableStateOf(false) }
+    var weatherExplainer by remember { mutableStateOf(false) }
+    var weather by remember { mutableStateOf(prefs.loadWeather()) }
+    var refreshTick by remember { mutableStateOf(0) }
+    var isDefault by remember { mutableStateOf(isDefaultLauncher(ctx)) }
+
+    val roleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        isDefault = isDefaultLauncher(ctx)
+    }
+    val locationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) { prefs.showWeather = true; refreshTick++ }
+        else Toast.makeText(ctx, "Weather needs approximate location", Toast.LENGTH_SHORT).show()
+    }
+
+    DisposableEffect(Unit) {
+        val act = ctx as ComponentActivity
+        val obs = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_RESUME) { isDefault = isDefaultLauncher(ctx); refreshTick++ }
+        }
+        act.lifecycle.addObserver(obs)
+        onDispose { act.lifecycle.removeObserver(obs) }
+    }
 
     DisposableEffect(Unit) {
         fun reload() { apps = repo.load() }
@@ -148,16 +313,52 @@ fun NikoApp() {
         onDispose { la.unregisterCallback(cb) }
     }
 
-    val dockApps = remember(apps, dockKeys) {
-        val chosen = dockKeys.mapNotNull { k -> apps.firstOrNull { it.key == k } }
-        (if (chosen.isEmpty()) defaultDockApps(ctx, apps) else chosen).take(4)
+    // Weather refresh: at most every 30 minutes
+    LaunchedEffect(prefs.showWeather, refreshTick) {
+        if (!prefs.showWeather || !hasLocationPermission(ctx)) return@LaunchedEffect
+        val cached = weather
+        if (cached != null && System.currentTimeMillis() - cached.time < 30 * 60 * 1000L) return@LaunchedEffect
+        val loc = getApproxLocation(ctx) ?: return@LaunchedEffect
+        fetchWeather(loc.latitude, loc.longitude)?.let { weather = it; prefs.saveWeather(it) }
     }
 
-    fun launch(app: AppEntry) = la.startMainActivity(app.component, app.user, null, null)
+    // ----- Dock -----
+    val defaultDock = remember(apps) { defaultDockApps(ctx, apps) }
+    val pinnedApps = remember(apps, pinnedKeys) {
+        pinnedKeys?.let { ks -> ks.mapNotNull { k -> apps.firstOrNull { it.key == k } } } ?: defaultDock
+    }
+    val recentApps = remember(apps, recentKeys) {
+        recentKeys.mapNotNull { k -> apps.firstOrNull { it.key == k } }
+    }
+    val dockApps = when (prefs.dockMode) {
+        "recents" -> recentApps.ifEmpty { defaultDock }
+        "both" -> pinnedApps + recentApps.filter { r -> pinnedApps.none { it.key == r.key } }
+        else -> pinnedApps
+    }.take(5)
+
+    fun tick() { if (prefs.haptic) haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
+
+    fun launch(app: AppEntry) {
+        la.startMainActivity(app.component, app.user, null, null)
+        if (app.component.packageName != ctx.packageName) {
+            recentKeys = (listOf(app.key) + recentKeys.filter { it != app.key }).take(10)
+            prefs.saveRecents(recentKeys)
+        }
+    }
 
     fun pin(app: AppEntry) {
-        dockKeys = (dockApps.map { it.key }.filter { it != app.key } + app.key).takeLast(4)
-        prefs.edit().putString("dock", dockKeys.joinToString("|")).apply()
+        val list = (pinnedApps.map { it.key }.filter { it != app.key } + app.key).takeLast(5)
+        pinnedKeys = list
+        prefs.savePinned(list)
+        Toast.makeText(ctx, "${app.label} pinned to dock", Toast.LENGTH_SHORT).show()
+    }
+
+    fun removeFromDock(app: AppEntry) {
+        val list = pinnedApps.map { it.key }.filter { it != app.key }
+        pinnedKeys = list
+        prefs.savePinned(list)
+        recentKeys = recentKeys.filter { it != app.key }
+        prefs.saveRecents(recentKeys)
     }
 
     fun globalAction(action: Int, minSdk: Int = 26) {
@@ -169,46 +370,80 @@ fun NikoApp() {
         if (svc == null) needPermission = true else svc.performGlobalAction(action)
     }
 
-    BackHandler(enabled = drawerOpen) { drawerOpen = false }
+    fun openSafely(intent: Intent) {
+        try { ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) {}
+    }
 
-    Box(
-        Modifier
-            .fillMaxSize()
-            .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    globalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, 28)
-                })
-            }
-            .pointerInput(Unit) {
-                var total = 0f
-                detectVerticalDragGestures(
-                    onDragStart = { total = 0f },
-                    onVerticalDrag = { _, d -> total += d },
-                    onDragEnd = {
-                        if (total < -120f) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            drawerOpen = true
-                        } else if (total > 120f) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            globalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
+    BackHandler(enabled = settingsOpen || drawerOpen) {
+        if (settingsOpen) settingsOpen = false else drawerOpen = false
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        // ----- Home layer (gestures live here only) -----
+        Column(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            tick()
+                            globalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, 28)
+                        },
+                        onLongPress = { tick(); settingsOpen = true }
+                    )
+                }
+                .pointerInput(Unit) {
+                    var total = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { total = 0f },
+                        onVerticalDrag = { _, d -> total += d },
+                        onDragEnd = {
+                            if (total < -120f) { tick(); drawerOpen = true }
+                            else if (total > 120f) { tick(); globalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS) }
                         }
+                    )
+                }
+                .windowInsetsPadding(WindowInsets.systemBars)
+        ) {
+            if (prefs.showClock || prefs.showDate || prefs.showWeather) {
+                ClockWidget(
+                    prefs = prefs, weather = weather,
+                    onClockTap = { openSafely(Intent(AlarmClock.ACTION_SHOW_ALARMS)) },
+                    onDateTap = {
+                        openSafely(Intent(Intent.ACTION_VIEW,
+                            Uri.parse("content://com.android.calendar/time/${System.currentTimeMillis()}")))
                     }
                 )
             }
-    ) {
-        // Home screen
-        Column(
-            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars),
-            verticalArrangement = Arrangement.Bottom
-        ) {
+            Spacer(Modifier.weight(1f))
+
+            if (!isDefault) {
+                Surface(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Row(
+                        Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Niko is not your default launcher", Modifier.weight(1f),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 14.sp)
+                        Button(onClick = {
+                            try { roleLauncher.launch(defaultLauncherIntent(ctx)) }
+                            catch (e: Exception) { openSafely(Intent(Settings.ACTION_HOME_SETTINGS)) }
+                        }) { Text("Set default") }
+                    }
+                }
+            }
+
             Text(
                 "Swipe up for apps",
                 Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp),
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                 fontSize = 12.sp
             )
-            if (showDock) {
+            if (prefs.showDock && dockApps.isNotEmpty()) {
                 Surface(
                     Modifier.fillMaxWidth().padding(12.dp),
                     shape = RoundedCornerShape(28.dp),
@@ -216,8 +451,8 @@ fun NikoApp() {
                 ) {
                     Row(Modifier.padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                         dockApps.forEach { app ->
-                            AppIcon(app, showLabel = false, modifier = Modifier.weight(1f),
-                                onClick = { launch(app) })
+                            DockItem(app, Modifier.weight(1f), onClick = { launch(app) },
+                                onRemove = { removeFromDock(app) })
                         }
                     }
                 }
@@ -226,13 +461,42 @@ fun NikoApp() {
 
         if (drawerOpen) {
             Drawer(
-                apps = apps,
+                apps = apps, prefs = prefs,
                 onLaunch = { launch(it); drawerOpen = false },
                 onPin = { pin(it) },
-                showDock = showDock,
-                onToggleDock = { showDock = !showDock }
+                onSettings = { settingsOpen = true }
             )
         }
+
+        if (settingsOpen) {
+            SettingsScreen(
+                prefs = prefs,
+                onBack = { settingsOpen = false },
+                onWeatherToggle = { enable ->
+                    if (!enable) prefs.showWeather = false
+                    else if (hasLocationPermission(ctx)) { prefs.showWeather = true; refreshTick++ }
+                    else weatherExplainer = true
+                }
+            )
+        }
+    }
+
+    if (weatherExplainer) {
+        AlertDialog(
+            onDismissRequest = { weatherExplainer = false },
+            title = { Text("Show weather?") },
+            text = {
+                Text("Niko needs your approximate location to fetch the forecast from Open-Meteo. " +
+                     "Your location is rounded to about 1 km before it is sent, and Niko never tracks you in the background.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    weatherExplainer = false
+                    locationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                }) { Text("Continue") }
+            },
+            dismissButton = { TextButton(onClick = { weatherExplainer = false }) { Text("Not now") } }
+        )
     }
 
     if (needPermission) {
@@ -249,10 +513,7 @@ fun NikoApp() {
             confirmButton = {
                 TextButton(onClick = {
                     needPermission = false
-                    ctx.startActivity(
-                        android.content.Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
+                    openSafely(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }) { Text("Open Settings") }
             },
             dismissButton = { TextButton(onClick = { needPermission = false }) { Text("Not now") } }
@@ -260,17 +521,66 @@ fun NikoApp() {
     }
 }
 
+// ---------- Clock / date / weather ----------
+@Composable
+fun ClockWidget(prefs: NikoPrefs, weather: WeatherInfo?, onClockTap: () -> Unit, onDateTap: () -> Unit) {
+    val ctx = LocalContext.current
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(60_000L - now % 60_000L)
+        }
+    }
+    val timeFmt = if (DateFormat.is24HourFormat(ctx)) "HH:mm" else "h:mm"
+    val time = SimpleDateFormat(timeFmt, Locale.getDefault()).format(Date(now))
+    val date = SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(Date(now))
+    val color = MaterialTheme.colorScheme.onSurface
+
+    Column(Modifier.fillMaxWidth().padding(start = 24.dp, top = 40.dp, end = 24.dp)) {
+        if (prefs.showClock) {
+            Text(time, fontSize = 64.sp, fontWeight = FontWeight.Light, color = color,
+                modifier = Modifier.clickable(onClick = onClockTap))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (prefs.showDate) {
+                Text(date, fontSize = 16.sp, color = color,
+                    modifier = Modifier.clickable(onClick = onDateTap))
+            }
+            if (prefs.showWeather && weather != null) {
+                val temp = if (prefs.tempUnit == "F") weather.tempC * 9 / 5 + 32 else weather.tempC
+                if (prefs.showDate) Spacer(Modifier.width(12.dp))
+                Text("${weatherEmoji(weather.code)} ${Math.round(temp)}°${prefs.tempUnit}",
+                    fontSize = 16.sp, color = color)
+            }
+        }
+    }
+}
+
+// ---------- Dock item with remove menu ----------
+@Composable
+fun DockItem(app: AppEntry, modifier: Modifier, onClick: () -> Unit, onRemove: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Box(modifier) {
+        AppIcon(app, showLabel = false, modifier = Modifier.fillMaxWidth(), onClick = onClick,
+            onLongClick = { menu = true })
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text("Remove from dock") }, onClick = { menu = false; onRemove() })
+        }
+    }
+}
+
 // ---------- Drawer ----------
 @Composable
 fun Drawer(
     apps: List<AppEntry>,
+    prefs: NikoPrefs,
     onLaunch: (AppEntry) -> Unit,
     onPin: (AppEntry) -> Unit,
-    showDock: Boolean,
-    onToggleDock: () -> Unit
+    onSettings: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
-    var gridMode by remember { mutableStateOf(true) }
+    var gridMode by remember { mutableStateOf(prefs.drawerGrid) }
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
@@ -291,7 +601,7 @@ fun Drawer(
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = { gridMode = !gridMode }) { Text(if (gridMode) "Switch to list" else "Switch to grid") }
-                TextButton(onClick = onToggleDock) { Text(if (showDock) "Hide dock" else "Show dock") }
+                TextButton(onClick = onSettings) { Text("Settings") }
             }
             Row(Modifier.weight(1f)) {
                 Box(Modifier.weight(1f)) {
@@ -307,25 +617,90 @@ fun Drawer(
                         }
                     }
                 }
-                // A–Z index
-                Column(
-                    Modifier.fillMaxHeight().padding(start = 4.dp),
-                    verticalArrangement = Arrangement.SpaceEvenly
-                ) {
+                // A–Z index: letters share the full height so all of them fit
+                Column(Modifier.fillMaxHeight().width(28.dp)) {
                     letters.forEach { c ->
-                        Text(c.toString(), fontSize = 11.sp, color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.clickable {
+                        Box(
+                            Modifier.weight(1f).fillMaxWidth().clickable {
                                 val i = filtered.indexOfFirst { it.label.first().uppercaseChar() == c }
                                 if (i >= 0) scope.launch {
                                     if (gridMode) gridState.scrollToItem(i) else listState.scrollToItem(i)
                                 }
-                            }.padding(horizontal = 6.dp, vertical = 1.dp))
+                            },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(c.toString(), fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
             }
             Text("Long-press an app to pin it to the dock", fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
                 modifier = Modifier.padding(vertical = 6.dp))
+        }
+    }
+}
+
+// ---------- Settings ----------
+@Composable
+fun SettingsScreen(prefs: NikoPrefs, onBack: () -> Unit, onWeatherToggle: (Boolean) -> Unit) {
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+        Column(
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)
+                .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onBack) { Text("‹ Back") }
+                Text("Niko settings", fontSize = 20.sp, fontWeight = FontWeight.Medium)
+            }
+            SectionTitle("Home screen")
+            SwitchRow("Show clock", prefs.showClock) { prefs.showClock = it }
+            SwitchRow("Show date", prefs.showDate) { prefs.showDate = it }
+            SwitchRow("Show weather (approximate location)", prefs.showWeather) { onWeatherToggle(it) }
+            ChoiceRow("Temperature unit", listOf("C" to "°C", "F" to "°F"), prefs.tempUnit) { prefs.tempUnit = it }
+
+            SectionTitle("Dock")
+            SwitchRow("Show dock", prefs.showDock) { prefs.showDock = it }
+            ChoiceRow("Dock shows", listOf("pinned" to "Pinned", "recents" to "Recents", "both" to "Both"),
+                prefs.dockMode) { prefs.dockMode = it }
+            Text("Pin apps by long-pressing them in the drawer (up to 5). Long-press a dock icon to remove it.",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+
+            SectionTitle("Drawer")
+            SwitchRow("Open drawer in grid view", prefs.drawerGrid) { prefs.drawerGrid = it }
+
+            SectionTitle("Gestures")
+            SwitchRow("Haptic feedback", prefs.haptic) { prefs.haptic = it }
+            Text("Swipe up: apps · Swipe down: notifications · Double-tap: lock · Long-press: settings",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+fun SectionTitle(text: String) {
+    Text(text, Modifier.padding(top = 20.dp, bottom = 4.dp), fontSize = 13.sp,
+        fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.primary)
+}
+
+@Composable
+fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), fontSize = 16.sp)
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+fun ChoiceRow(label: String, options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
+    Column(Modifier.padding(vertical = 4.dp)) {
+        Text(label, fontSize = 16.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            options.forEach { (value, title) ->
+                RadioButton(selected = selected == value, onClick = { onSelect(value) })
+                Text(title, Modifier.clickable { onSelect(value) }.padding(end = 12.dp), fontSize = 14.sp)
+            }
         }
     }
 }
